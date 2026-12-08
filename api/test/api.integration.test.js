@@ -93,6 +93,28 @@ test('MySQL API acceptance workflow', { skip: process.env.QUOTE_FLOW_DB_TESTS !=
     assert.equal(createdBid.status, 201);
     bidId = createdBid.data.bid.id;
     assert.match(createdBid.data.bid.bid_number, /^QF-\d{4}-[A-Z0-9]{6}$/);
+    const updatedBid = await request(`/bids/${bidId}`, 'PATCH', {
+      project_name: `QF Edited Bid ${suffix}`,
+      project_location: 'Seattle, Washington',
+      bid_deadline: dateFromToday(30),
+      owner_name: 'Jordan Lee',
+      version: createdBid.data.bid.version
+    });
+    assert.equal(updatedBid.status, 200);
+    assert.equal(updatedBid.data.bid.project_name, `QF Edited Bid ${suffix}`);
+    assert.equal(updatedBid.data.bid.owner_name, 'Jordan Lee');
+    assert.equal(updatedBid.data.bid.version, 1);
+    assert.equal((await request(`/bids/${bidId}`, 'PATCH', {
+      project_name: 'Stale update',
+      version: createdBid.data.bid.version
+    })).status, 409);
+    assert.equal((await request(`/bids/${bidId}`, 'PATCH', {
+      owner_name: '',
+      version: updatedBid.data.bid.version
+    })).status, 400);
+    const initialBidEvents = await request(`/bids/${bidId}/events`);
+    assert.deepEqual(initialBidEvents.data.events.map((event) => event.event_type).sort(), ['CREATED', 'UPDATED']);
+    assert.equal(initialBidEvents.data.events[0].actor_name, 'Acceptance Owner');
     const [foreignOrganization] = await pool.execute('INSERT INTO organizations (name) VALUES (?)', [`QF Foreign ${suffix}`]);
     otherOrganizationId = foreignOrganization.insertId;
     const [foreignBid] = await pool.execute(
@@ -127,6 +149,10 @@ test('MySQL API acceptance workflow', { skip: process.env.QUOTE_FLOW_DB_TESTS !=
     });
     assert.equal(defaultRequest.status, 201);
     assert.equal(defaultRequest.data.request.requested_due_date, dateFromToday(28));
+    assert.equal((await request(`/bids/${bidId}`, 'PATCH', {
+      bid_deadline: dateFromToday(27),
+      version: updatedBid.data.bid.version
+    })).status, 400);
 
     const due = dateFromToday(-1);
     assert.equal((await request('/requests', 'POST', {
@@ -327,6 +353,7 @@ test('MySQL API acceptance workflow', { skip: process.env.QUOTE_FLOW_DB_TESTS !=
     assert.equal(Object.hasOwn(supplierRequests.data.requests[0], 'owner_name'), false);
     assert.equal(Object.hasOwn(supplierRequests.data, 'plugs'), false);
     assert.equal((await request('/bids')).status, 403);
+    assert.equal((await request('/bids?status=ARCHIVED')).status, 403);
     const supplierDocuments = await request('/supplier/documents');
     assert.equal(supplierDocuments.status, 200);
     assert.ok(supplierDocuments.data.documents.some((document) => Number(document.id) === Number(planDocumentId)));
@@ -358,14 +385,42 @@ test('MySQL API acceptance workflow', { skip: process.env.QUOTE_FLOW_DB_TESTS !=
       );
       batchSupplierIds.push(supplier.insertId);
     }
+    const incompleteBatchRfq = await request('/rfqs', 'POST', {
+      bid_id: bidId,
+      supplier_ids: [batchSupplierIds[0]],
+      owner_name: 'Alex Morgan',
+      requested_due_date: dateFromToday(7),
+      items: [{ package_name: `Incomplete checklist ${suffix}` }]
+    });
+    assert.equal(incompleteBatchRfq.status, 400);
+    assert.match(incompleteBatchRfq.data.error, /scope details/i);
     const batchRfq = await request('/rfqs', 'POST', {
       bid_id: bidId,
       supplier_ids: batchSupplierIds,
       owner_name: 'Alex Morgan',
       requested_due_date: dateFromToday(7),
       items: [
-        { package_name: `Batch equipment ${suffix}`, scope_description: 'Supply and commission equipment.', quantity: 3, unit_of_measure: 'EA', critical: true },
-        { package_name: `Batch controls ${suffix}`, specification_reference: 'E-204', quantity: 1, unit_of_measure: 'LOT' }
+        {
+          package_name: `Batch equipment ${suffix}`,
+          scope_description: 'Supply and commission equipment.',
+          quantity: 3,
+          unit_of_measure: 'EA',
+          delivery_location: 'Project receiving dock.',
+          supplier_instructions: 'Include applicable tax, freight and installation.',
+          not_applicable: { specification_reference: 'No separate drawing reference is available for this equipment.' },
+          critical: true
+        },
+        {
+          package_name: `Batch controls ${suffix}`,
+          specification_reference: 'E-204',
+          quantity: 1,
+          unit_of_measure: 'LOT',
+          supplier_instructions: 'Include applicable tax, freight and installation.',
+          not_applicable: {
+            scope_description: 'The specification reference fully defines this package.',
+            delivery_location: 'Delivery location will be confirmed before award.'
+          }
+        }
       ]
     });
     assert.equal(batchRfq.status, 201);
@@ -382,12 +437,26 @@ test('MySQL API acceptance workflow', { skip: process.env.QUOTE_FLOW_DB_TESTS !=
     assert.equal(batchRows.length, 4);
     assert.ok(batchRows.every((row) => row.status === 'NOT_SENT' && row.sent_at === null));
     assert.equal(Number(batchRows[0].quantity), 3);
+    const savedNotApplicable = typeof batchRows[0].not_applicable_json === 'string'
+      ? JSON.parse(batchRows[0].not_applicable_json)
+      : batchRows[0].not_applicable_json;
+    assert.deepEqual(savedNotApplicable, {
+      specification_reference: 'No separate drawing reference is available for this equipment.'
+    });
     assert.equal((await request('/rfqs', 'POST', {
       bid_id: bidId,
       supplier_ids: [batchSupplierIds[0]],
       owner_name: 'Alex Morgan',
       requested_due_date: dateFromToday(7),
-      items: [{ package_name: `Batch equipment ${suffix}` }]
+      items: [{
+        package_name: `Batch equipment ${suffix}`,
+        scope_description: 'Equipment',
+        specification_reference: 'N/A reference',
+        quantity: 1,
+        unit_of_measure: 'EA',
+        delivery_location: 'Project site',
+        supplier_instructions: 'Include taxes.',
+      }]
     })).status, 409);
 
     await pool.execute(
@@ -412,6 +481,10 @@ test('MySQL API acceptance workflow', { skip: process.env.QUOTE_FLOW_DB_TESTS !=
       `Batch equipment ${suffix}`,
       `Batch controls ${suffix}`
     ]);
+    assert.equal(
+      batchPortal.data.requests.find((item) => item.package_name === `Batch controls ${suffix}`).not_applicable_reasons.scope_description,
+      'The specification reference fully defines this package.'
+    );
     const acknowledgedBatch = await request(`/supplier/rfqs/${rfqBatchId}/acknowledge`, 'POST', {});
     assert.equal(acknowledgedBatch.status, 200);
     assert.equal(acknowledgedBatch.data.updated_count, 2);
@@ -493,7 +566,16 @@ test('MySQL API acceptance workflow', { skip: process.env.QUOTE_FLOW_DB_TESTS !=
       selection_mode: 'MATCHING',
       owner_name: 'Customer One Owner',
       requested_due_date: dateFromToday(7),
-      items: [{ package_name: `HVAC catalog ${suffix}`, scope_description: 'Commercial HVAC equipment' }]
+      items: [{
+        package_name: `HVAC catalog ${suffix}`,
+        scope_description: 'Commercial HVAC equipment',
+        supplier_instructions: 'Include tax, freight and installation.',
+        not_applicable: {
+          specification_reference: 'No separate specification reference is available.',
+          quantity_and_unit: 'Provide a complete package price.',
+          delivery_location: 'The project site is the delivery location.'
+        }
+      }]
     });
     assert.equal(matchedRfq.status, 201);
     assert.ok(matchedRfq.data.rfq.supplier_count >= 1);
@@ -513,6 +595,10 @@ test('MySQL API acceptance workflow', { skip: process.env.QUOTE_FLOW_DB_TESTS !=
     authCookie = supplierAccountCookie;
     const marketplaceRequests = await request('/supplier/requests');
     assert.ok(marketplaceRequests.data.requests.some((item) => Number(item.id) === Number(matchedRequests[0].id)));
+    assert.equal(
+      marketplaceRequests.data.requests.find((item) => Number(item.id) === Number(matchedRequests[0].id)).not_applicable_reasons.quantity_and_unit,
+      'Provide a complete package price.'
+    );
     const firstSupplierQuote = await request(`/supplier/requests/${matchedRequests[0].id}/quote`, 'POST', {
       amount: 12500,
       currency: 'USD',
@@ -555,6 +641,43 @@ test('MySQL API acceptance workflow', { skip: process.env.QUOTE_FLOW_DB_TESTS !=
     const pdfReport = await request(`/bids/${firstCompanyBid.data.bid.id}/report.pdf`);
     assert.match(pdfReport.data, /^%PDF-1\.4/);
 
+    const duplicatedBid = await request(`/bids/${firstCompanyBid.data.bid.id}/duplicate`, 'POST', {
+      project_name: 'Customer One Bid Copy',
+      bid_deadline: dateFromToday(45),
+      owner_name: 'Customer One Owner'
+    });
+    assert.equal(duplicatedBid.status, 201);
+    assert.equal(duplicatedBid.data.copied_request_count, 1);
+    tenantBidIds.push(duplicatedBid.data.bid.id);
+    const duplicatedWorkspace = await request(`/bids/${duplicatedBid.data.bid.id}/requests`);
+    assert.equal(duplicatedWorkspace.data.requests.length, 1);
+    assert.equal(duplicatedWorkspace.data.requests[0].status, 'NOT_SENT');
+    assert.equal(duplicatedWorkspace.data.requests[0].sent_at, null);
+    assert.equal(duplicatedWorkspace.data.quotes.length, 0);
+    assert.equal(duplicatedWorkspace.data.activities.length, 1);
+    assert.equal((await request(`/bids/${duplicatedBid.data.bid.id}/report`)).status, 409);
+    const archivedBid = await request(`/bids/${duplicatedBid.data.bid.id}/archive`, 'POST', {
+      version: duplicatedBid.data.bid.version
+    });
+    assert.equal(archivedBid.status, 200);
+    assert.equal(archivedBid.data.bid.status, 'ARCHIVED');
+    assert.ok((await request('/bids?status=ARCHIVED')).data.bids.some((item) => item.id === duplicatedBid.data.bid.id));
+    assert.ok(!(await request('/bids')).data.bids.some((item) => item.id === duplicatedBid.data.bid.id));
+    assert.ok((await request(`/bids/${firstCompanyBid.data.bid.id}/events`)).data.events.some((event) => event.event_type === 'DUPLICATED'));
+    assert.equal((await request(`/bids/${duplicatedBid.data.bid.id}/reopen`, 'POST', {
+      version: duplicatedBid.data.bid.version
+    })).status, 409);
+    const reopenedBid = await request(`/bids/${duplicatedBid.data.bid.id}/reopen`, 'POST', {
+      version: archivedBid.data.bid.version
+    });
+    assert.equal(reopenedBid.status, 200);
+    assert.equal(reopenedBid.data.bid.status, 'ACTIVE');
+    const [bidEvents] = await pool.execute(
+      'SELECT event_type FROM bid_events WHERE bid_id = ? ORDER BY id',
+      [duplicatedBid.data.bid.id]
+    );
+    assert.deepEqual(bidEvents.map((event) => event.event_type), ['CREATED', 'ARCHIVED', 'REOPENED']);
+
     const secondSignup = await request('/auth/signup', 'POST', {
       company_name: `QF Customer Two ${suffix}`,
       display_name: 'Customer Two Owner',
@@ -584,9 +707,13 @@ test('MySQL API acceptance workflow', { skip: process.env.QUOTE_FLOW_DB_TESTS !=
     assert.ok(!(await request('/supplier/documents')).data.documents.some((document) => Number(document.bid_id) === Number(secondCompanyBid.data.bid.id)));
     assert.equal((await request(`/supplier/documents/${secondPlan.data.document_id}/download`)).status, 404);
     authCookie = secondCompanyCookie;
-    assert.deepEqual((await request('/bids', 'GET', undefined, firstCompanyCookie)).data.bids.map((item) => item.id), [firstCompanyBid.data.bid.id]);
+    assert.deepEqual(
+      (await request('/bids', 'GET', undefined, firstCompanyCookie)).data.bids.map((item) => item.id),
+      [firstCompanyBid.data.bid.id, duplicatedBid.data.bid.id]
+    );
     assert.deepEqual((await request('/bids', 'GET', undefined, secondCompanyCookie)).data.bids.map((item) => item.id), [secondCompanyBid.data.bid.id]);
     assert.equal((await request(`/bids/${secondCompanyBid.data.bid.id}/requests`, 'GET', undefined, firstCompanyCookie)).status, 404);
+    assert.equal((await request(`/bids/${firstCompanyBid.data.bid.id}/events`, 'GET', undefined, secondCompanyCookie)).status, 404);
   } finally {
     const cleanupBidIds = [...tenantBidIds, bidId].filter(Boolean);
     if (cleanupBidIds.length) {

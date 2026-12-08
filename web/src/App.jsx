@@ -167,6 +167,8 @@ function App() {
 
 function InternalWorkspace({ session, onLogout }) {
   const [bids, setBids] = useState([]);
+  const [archivedBids, setArchivedBids] = useState([]);
+  const [archivedBidId, setArchivedBidId] = useState('');
   const [selectedId, setSelectedId] = useState(null);
   const [workspace, setWorkspace] = useState(null);
   const [documentRoom, setDocumentRoom] = useState({ documents: [], events: [] });
@@ -178,6 +180,7 @@ function InternalWorkspace({ session, onLogout }) {
   const [modal, setModal] = useState(null);
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('OUTSTANDING');
+  const [sortMode, setSortMode] = useState('DEFAULT');
   const [ownerFilter, setOwnerFilter] = useState('');
   const [bufferDays, setBufferDays] = useState(2);
   const [criticalOnly, setCriticalOnly] = useState(false);
@@ -194,8 +197,13 @@ function InternalWorkspace({ session, onLogout }) {
   const isOwner = session.role === 'OWNER_MANAGER';
 
   const refreshBids = useCallback(async (preferredId) => {
-    const result = await api('/bids');
+    const [result, archivedResult] = await Promise.all([
+      api('/bids'),
+      api('/bids?status=ARCHIVED')
+    ]);
     setBids(result.bids);
+    setArchivedBids(archivedResult.bids);
+    setArchivedBidId((current) => archivedResult.bids.some((bid) => String(bid.id) === current) ? current : '');
     const id = preferredId || selectedId || result.bids[0]?.id;
     if (id && result.bids.some((bid) => bid.id === id)) {
       setSelectedId(id);
@@ -259,7 +267,7 @@ function InternalWorkspace({ session, onLogout }) {
   const taskOwnerNames = useMemo(() => [...new Set(tasks.map((task) => task.owner_name))].sort(), [tasks]);
   const filteredRequests = useMemo(() => {
     const needle = query.trim().toLowerCase();
-    return (workspace?.requests || []).filter((request) => {
+    const filtered = (workspace?.requests || []).filter((request) => {
       const isOutstanding = !['RECEIVED', 'DECLINED'].includes(request.status);
       if (statusFilter === 'OUTSTANDING' && !isOutstanding) return false;
       if (statusFilter !== 'OUTSTANDING' && statusFilter !== 'ALL' && request.status !== statusFilter) return false;
@@ -268,7 +276,16 @@ function InternalWorkspace({ session, onLogout }) {
       if (needle && !`${request.company_name} ${request.package_name} ${request.owner_name} ${request.next_action || ''}`.toLowerCase().includes(needle)) return false;
       return true;
     });
-  }, [workspace, query, statusFilter, ownerFilter, criticalOnly]);
+    if (sortMode === 'DEFAULT') return filtered;
+    const comparators = {
+      DUE: (left, right) => left.requested_due_date.localeCompare(right.requested_due_date),
+      SUPPLIER: (left, right) => left.company_name.localeCompare(right.company_name),
+      PACKAGE: (left, right) => left.package_name.localeCompare(right.package_name),
+      OWNER: (left, right) => left.owner_name.localeCompare(right.owner_name),
+      STATUS: (left, right) => left.status.localeCompare(right.status)
+    };
+    return filtered.sort(comparators[sortMode]);
+  }, [workspace, query, statusFilter, ownerFilter, criticalOnly, sortMode]);
 
   async function perform(action) {
     setBusy(true);
@@ -462,8 +479,20 @@ function InternalWorkspace({ session, onLogout }) {
                 <div className="project-select"><span className="project-mark">R</span><div><span className="project-overline">ACTIVE PROJECT</span><select aria-label="Select active bid" value={selectedId || ''} onChange={(event) => selectBid(Number(event.target.value))}>{bids.map((bid) => <option key={bid.id} value={bid.id}>{bid.project_name} · {bid.bid_number}</option>)}{!bids.length && <option value="">No active bids yet</option>}</select></div><span className="bid-status">ACTIVE</span></div>
                 <div className="deadline-block"><span>BID SUBMISSION</span><strong>{prettyDate(currentBid?.bid_deadline)}</strong><small><Glyph name="clock" size={14} /> {currentBid ? daysUntil(currentBid.bid_deadline) : 'Create your first bid'}</small></div>
                 <div className="bid-owner"><span>BID OWNER</span><div className="owner-avatar">{currentBid?.owner_name?.split(' ').map((part) => part[0]).slice(0, 2).join('') || '—'}</div><strong>{currentBid?.owner_name || 'Unassigned'}</strong></div>
-                {canEditBids && <button className="edit-bid" onClick={() => setModal({ type: 'location' })} aria-label="Update project service location">•••</button>}
               </div>
+              {canEditBids && <div className="heading-actions project-lifecycle">
+                <button className="button button-outline" disabled={!currentBid} onClick={() => setModal({ type: 'editBid' })}>Edit project</button>
+                <button className="button button-outline" disabled={!currentBid} onClick={() => setModal({ type: 'duplicateBid' })}>Duplicate project</button>
+                <button className="button button-outline" disabled={!currentBid} onClick={() => perform(() => api(`/bids/${selectedId}/archive`, { method: 'POST', body: { version: currentBid.version } })).catch(() => {})}>Archive project</button>
+                <select className="select-small" aria-label="Archived projects" value={archivedBidId} onChange={(event) => setArchivedBidId(event.target.value)}>
+                  <option value="">Select archived project</option>
+                  {archivedBids.map((bid) => <option key={bid.id} value={bid.id}>{bid.project_name}</option>)}
+                </select>
+                <button className="button button-outline" disabled={!archivedBidId} onClick={() => {
+                  const archivedBid = archivedBids.find((bid) => String(bid.id) === archivedBidId);
+                  if (archivedBid) perform(() => api(`/bids/${archivedBid.id}/reopen`, { method: 'POST', body: { version: archivedBid.version } })).catch(() => {});
+                }}>Reopen project</button>
+              </div>}
 
               <div className="metrics-grid">
                 {metrics.map((metric, index) => <article className={`metric-card metric-${metric.tone}`} key={metric.label}><div className="metric-label">{metric.label}<span className={`metric-indicator indicator-${metric.tone}`}>{index === 0 ? <Glyph name="grid" size={15} /> : index === 1 ? '↗' : index === 2 ? <Glyph name="clock" size={15} /> : <Glyph name="warning" size={15} />}</span></div><div className="metric-value">{loading ? '—' : metric.value}</div><div className="metric-note">{metric.note}</div></article>)}
@@ -477,6 +506,14 @@ function InternalWorkspace({ session, onLogout }) {
                   <label className="search-field"><Glyph name="search" size={17} /><input placeholder="Search supplier, package, owner..." value={query} onChange={(event) => setQuery(event.target.value)} /></label>
                   <select aria-label="Filter by status" value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}><option value="OUTSTANDING">Outstanding</option><option value="ALL">All responses</option>{Object.entries(STATUS_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select>
                   <select aria-label="Filter by owner" value={ownerFilter} onChange={(event) => setOwnerFilter(event.target.value)}><option value="">Every owner</option>{ownerNames.map((name) => <option key={name}>{name}</option>)}</select>
+                  <select aria-label="Sort supplier responses" value={sortMode} onChange={(event) => setSortMode(event.target.value)}>
+                    <option value="DEFAULT">Default order</option>
+                    <option value="DUE">Quote due · earliest first</option>
+                    <option value="SUPPLIER">Supplier · A to Z</option>
+                    <option value="PACKAGE">Package · A to Z</option>
+                    <option value="OWNER">Owner · A to Z</option>
+                    <option value="STATUS">Status · A to Z</option>
+                  </select>
                   <button className={criticalOnly ? 'critical-filter selected' : 'critical-filter'} onClick={() => setCriticalOnly(!criticalOnly)}><Glyph name="warning" size={15} />Critical only</button>
                 </div>
                 <RequestTable requests={filteredRequests} plugs={workspace?.plugs || []} onStatus={changeStatus} onAction={(type, request) => setModal({ type, request })} permissions={{ canFollowUp, canRecordQuotes, canAddPlugs }} />
@@ -490,7 +527,8 @@ function InternalWorkspace({ session, onLogout }) {
 
       {modal && <Modal title={modalTitle(modal.type, modal.request)} onClose={() => !busy && setModal(null)}>
         {modal.type === 'bid' && <BidForm ownerName={session.display_name} busy={busy} onSubmit={(values) => perform(() => api('/bids', { method: 'POST', body: values }))} />}
-        {modal.type === 'location' && <BidLocationForm bid={currentBid} busy={busy} onSubmit={(values) => perform(() => api(`/bids/${selectedId}/location`, { method: 'PATCH', body: values }))} />}
+        {modal.type === 'editBid' && <BidEditForm bid={currentBid} busy={busy} onSubmit={(values) => perform(() => api(`/bids/${selectedId}`, { method: 'PATCH', body: { ...values, version: currentBid.version } }))} />}
+        {modal.type === 'duplicateBid' && <BidDuplicateForm bid={currentBid} ownerName={session.display_name} busy={busy} onSubmit={(values) => perform(() => api(`/bids/${selectedId}/duplicate`, { method: 'POST', body: values }))} />}
         {modal.type === 'request' && <RequestForm ownerName={session.display_name} bid={currentBid} bufferDays={bufferDays} busy={busy} onSubmit={(values) => perform(() => api('/requests', { method: 'POST', body: values }))} />}
         {modal.type === 'rfq' && <RfqForm
           ownerName={session.display_name}
@@ -1122,10 +1160,11 @@ function SupplierRequestCard({ request, grouped = false, quotes, attachments, bu
   const isClosed = ['DECLINED'].includes(request.status);
   return <article className="supplier-request-card">
     <div className="supplier-request-heading"><div>{!grouped && <p className="eyebrow">{request.project_name}</p>}<h2>{request.package_name}</h2>{!grouped && <p>Quote requested by <strong>{prettyDate(request.requested_due_date)}</strong> · Bid submission {prettyDate(request.bid_deadline)}</p>}</div>{!grouped && <span className={`status-pill status-${request.status.toLowerCase()}`}><i />{STATUS_LABELS[request.status] || request.status}</span>}</div>
-    {(request.scope_description || request.specification_reference || request.quantity || request.delivery_location || request.supplier_instructions) && <section className="supplier-scope">
+    {(request.scope_description || request.specification_reference || request.quantity || request.delivery_location || request.supplier_instructions || Object.keys(request.not_applicable_reasons || {}).length > 0) && <section className="supplier-scope">
       {request.scope_description && <p>{request.scope_description}</p>}
       <div>{request.specification_reference && <span><strong>Reference</strong>{request.specification_reference}</span>}{request.quantity && <span><strong>Quantity</strong>{request.quantity} {request.unit_of_measure || ''}</span>}{request.delivery_location && <span><strong>Delivery</strong>{request.delivery_location}</span>}</div>
       {request.supplier_instructions && <p><strong>Quote instructions:</strong> {request.supplier_instructions}</p>}
+      {Object.entries(request.not_applicable_reasons || {}).map(([field, reason]) => <p key={field}><strong>{field.replaceAll('_', ' ')} not applicable:</strong> {reason}</p>)}
     </section>}
     {quotes.length > 0 && <section className="supplier-own-quotes"><h3>Your submitted quotations</h3>{quotes.map((quote) => <div key={quote.id}><strong>{formatCurrency(quote.amount, quote.currency)}</strong><span>Tax {formatCurrency(quote.taxes, quote.currency)} · Freight {formatCurrency(quote.freight, quote.currency)} · Installation {formatCurrency(quote.installation, quote.currency)}</span><small>Approval: {quote.approval_status || 'PENDING'}{quote.approval_note ? ` · ${quote.approval_note}` : ''}</small>{quote.exclusions && <small>Exclusions: {quote.exclusions}</small>}</div>)}</section>}
     {attachments.length > 0 && <section className="supplier-own-quotes"><h3>Documents</h3>{attachments.map((file) => <a key={file.id} href={`${API_URL}/attachments/${file.id}/download`} target="_blank" rel="noreferrer"><Glyph name="file" size={15} />{file.original_name}</a>)}</section>}
@@ -1181,7 +1220,7 @@ function daysUntil(value) {
 }
 
 function modalTitle(type, request) {
-  const titles = { bid: 'Create a bid', location: 'Project service location', request: 'Add supplier response', rfq: 'Create an RFQ', owner: 'Reassign request owner', history: 'Supplier activity history', activity: 'Log supplier follow-up', quote: 'Record quotation', plug: 'Add plug estimate', attachment: 'Attach supplier document' };
+  const titles = { bid: 'Create a bid', editBid: 'Edit project details', duplicateBid: 'Duplicate project', location: 'Project service location', request: 'Add supplier response', rfq: 'Create an RFQ', owner: 'Reassign request owner', history: 'Supplier activity history', activity: 'Log supplier follow-up', quote: 'Record quotation', plug: 'Add plug estimate', attachment: 'Attach supplier document' };
   return type === 'history' || type === 'activity' || type === 'quote' || type === 'plug' || type === 'attachment'
     ? `${titles[type]} · ${request?.company_name || ''}`
     : titles[type];
@@ -1221,6 +1260,28 @@ function BidForm({ onSubmit, busy, ownerName }) {
     <Field name="project_name" label="Project name" required placeholder="e.g. Northshore School Modernization" />
     <Field name="project_location" label="Project service location" placeholder="City, state / region, country" hint="Used to match suppliers who serve this project area." />
     <div className="form-grid"><Field name="bid_deadline" label="Bid submission deadline" type="date" defaultValue={dateInputValue(14)} required /><Field name="owner_name" label="Bid owner" required defaultValue={ownerName} /></div>
+  </ModalForm>;
+}
+
+function BidEditForm({ bid, onSubmit, busy }) {
+  return <ModalForm onSubmit={onSubmit} busy={busy} submit="Save project">
+    <Field name="project_name" label="Project name" required defaultValue={bid?.project_name || ''} />
+    <Field name="project_location" label="Project service location" defaultValue={bid?.project_location || ''} />
+    <div className="form-grid">
+      <Field name="bid_deadline" label="Bid submission deadline" type="date" defaultValue={String(bid?.bid_deadline || '').slice(0, 10)} required />
+      <Field name="owner_name" label="Bid owner" required defaultValue={bid?.owner_name || ''} />
+    </div>
+  </ModalForm>;
+}
+
+function BidDuplicateForm({ bid, ownerName, onSubmit, busy }) {
+  return <ModalForm onSubmit={onSubmit} busy={busy} submit="Create project copy">
+    <p className="form-intro">Project details and supplier/package assignments will be copied. Quotes, sent status, and follow-up history will not.</p>
+    <Field name="project_name" label="New project name" required defaultValue={`${bid?.project_name || ''} - Copy`} />
+    <div className="form-grid">
+      <Field name="bid_deadline" label="New bid submission deadline" type="date" defaultValue={dateInputValue(14)} required />
+      <Field name="owner_name" label="Bid owner" required defaultValue={ownerName || bid?.owner_name || ''} />
+    </div>
   </ModalForm>;
 }
 
@@ -1270,6 +1331,13 @@ function RfqForm({ bid, bufferDays, suppliers, supplierProfiles, onSubmit, busy,
       unit_of_measure: values[`item_${id}_unit_of_measure`],
       delivery_location: values[`item_${id}_delivery_location`],
       supplier_instructions: values[`item_${id}_supplier_instructions`],
+      not_applicable: {
+        scope_description: values[`item_${id}_scope_na_reason`],
+        specification_reference: values[`item_${id}_specification_na_reason`],
+        quantity_and_unit: values[`item_${id}_quantity_na_reason`],
+        delivery_location: values[`item_${id}_delivery_na_reason`],
+        supplier_instructions: values[`item_${id}_instructions_na_reason`]
+      },
       critical: values[`item_${id}_critical`] === 'on'
     }));
   }
@@ -1311,7 +1379,7 @@ function RfqForm({ bid, bufferDays, suppliers, supplierProfiles, onSubmit, busy,
     busy={busy}
     submit="Send RFQ"
   >
-    <p className="form-intro">Create one project RFQ with multiple line items and distribute it to several suppliers. Each supplier receives one email listing the full scope and gets a private portal link.</p>
+    <p className="form-intro">Create one project RFQ with multiple line items and distribute it to several suppliers. Each supplier receives one email listing the full scope and gets a private portal link. Supply every checklist detail or explain why it does not apply.</p>
     {!bid && <div className="form-error">Create or select a project before sending an RFQ.</div>}
     {!bid?.project_location && <div className="form-error">Set a project service location before using automatic supplier matching.</div>}
     <Field name="selection_mode" label="Supplier selection">
@@ -1348,7 +1416,11 @@ function RfqForm({ bid, bufferDays, suppliers, supplierProfiles, onSubmit, busy,
       <div className="form-grid"><Field name={`item_${id}_package_name`} label="Item / package name" required placeholder="e.g. HVAC equipment" /><Field name={`item_${id}_specification_reference`} label="Specification / drawing reference" placeholder="e.g. M-401, Section 23 05 00" /></div>
       <div className="form-grid"><Field name={`item_${id}_quantity`} label="Quantity" type="number" min="0" step="0.001" placeholder="Optional" /><Field name={`item_${id}_unit_of_measure`} label="Unit of measure" placeholder="e.g. each, LF, lot" /></div>
       <Field name={`item_${id}_scope_description`} label="Scope details"><textarea name={`item_${id}_scope_description`} rows="2" maxLength="20000" placeholder="Describe the requested work, materials and inclusions." /></Field>
+      <Field name={`item_${id}_scope_na_reason`} label="Scope N/A reason" placeholder="Explain why scope details do not apply, if blank" />
+      <Field name={`item_${id}_specification_na_reason`} label="Specification N/A reason" placeholder="Explain why no reference applies, if blank" />
+      <Field name={`item_${id}_quantity_na_reason`} label="Quantity / unit N/A reason" placeholder="Explain why quantity or unit does not apply, if either is blank" />
       <div className="form-grid"><Field name={`item_${id}_delivery_location`} label="Delivery location" placeholder="Jobsite or receiving address" /><Field name={`item_${id}_supplier_instructions`} label="Supplier instructions" placeholder="Tax, freight, installation, quote format" /></div>
+      <div className="form-grid"><Field name={`item_${id}_delivery_na_reason`} label="Delivery N/A reason" placeholder="Explain why delivery does not apply, if blank" /><Field name={`item_${id}_instructions_na_reason`} label="Commercial instructions N/A reason" placeholder="Explain why commercial instructions do not apply, if blank" /></div>
       <label className="check-field"><input type="checkbox" name={`item_${id}_critical`} /><span>Critical item <small>Flag as a bid-readiness risk if the quote is missing.</small></span></label>
     </section>)}</div>
   </ModalForm>;

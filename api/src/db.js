@@ -124,7 +124,8 @@ export async function initializeDatabase() {
       ['quantity', 'DECIMAL(14, 3) NULL'],
       ['unit_of_measure', 'VARCHAR(50) NULL'],
       ['delivery_location', 'VARCHAR(255) NULL'],
-      ['supplier_instructions', 'TEXT NULL']
+      ['supplier_instructions', 'TEXT NULL'],
+      ['not_applicable_json', 'JSON NULL']
     ];
     for (const [columnName, definition] of rfqColumns) {
       if (!existingRequestColumns.has(columnName)) {

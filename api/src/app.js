@@ -191,6 +191,13 @@ async function addActivity(connection, requestId, type, notes, fields = {}) {
   );
 }
 
+async function addBidEvent(connection, bidId, userId, type, details = {}) {
+  await connection.execute(
+    'INSERT INTO bid_events (bid_id, user_id, event_type, details_json) VALUES (?, ?, ?, ?)',
+    [bidId, userId, type, JSON.stringify(details)]
+  );
+}
+
 function asyncRoute(handler) {
   return (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
 }
@@ -635,7 +642,7 @@ app.get('/api/supplier/requests', requireRoles('SUPPLIER'), asyncRoute(async (re
   const isProfileAccount = Number(req.auth.supplier_profile_id) > 0;
   const [requests] = await pool.execute(
     `SELECT qr.id, qr.bid_id, qr.rfq_batch_id, qr.package_name, qr.scope_description, qr.specification_reference,
-       qr.quantity, qr.unit_of_measure, qr.delivery_location, qr.supplier_instructions,
+       qr.quantity, qr.unit_of_measure, qr.delivery_location, qr.supplier_instructions, qr.not_applicable_json,
        qr.requested_due_date, qr.sent_at, qr.status, qr.version,
        b.project_name, b.bid_deadline, s.company_name
      FROM quote_requests qr
@@ -646,6 +653,12 @@ app.get('/api/supplier/requests', requireRoles('SUPPLIER'), asyncRoute(async (re
      ORDER BY b.bid_deadline, qr.requested_due_date`,
     isProfileAccount ? [req.auth.supplier_profile_id] : [req.auth.supplier_id, req.auth.organization_id]
   );
+  for (const request of requests) {
+    request.not_applicable_reasons = typeof request.not_applicable_json === 'string'
+      ? JSON.parse(request.not_applicable_json)
+      : request.not_applicable_json || {};
+    delete request.not_applicable_json;
+  }
   const requestIds = requests.map((request) => request.id);
   let quotes = [];
   let attachments = [];
@@ -806,6 +819,8 @@ app.post('/api/supplier/requests/:id/quote', requireRoles('SUPPLIER'), asyncRout
 
 app.get('/api/bids', requireInternal, asyncRoute(async (req, res) => {
   const organizationId = req.auth.organization_id;
+  const status = req.query.status || 'ACTIVE';
+  if (!['ACTIVE', 'ARCHIVED'].includes(status)) throw httpError(400, 'Choose active or archived projects.');
   const [bids] = await pool.execute(
     `SELECT b.*,
        COUNT(qr.id) AS request_count,
@@ -818,28 +833,254 @@ app.get('/api/bids', requireInternal, asyncRoute(async (req, res) => {
          WHERE pr.bid_id = b.id AND pe.status = 'ACTIVE') AS active_plug_count
      FROM bids b
      LEFT JOIN quote_requests qr ON qr.bid_id = b.id
-     WHERE b.status = 'ACTIVE' AND b.organization_id = ?
+     WHERE b.status = ? AND b.organization_id = ?
      GROUP BY b.id
      ORDER BY b.bid_deadline, b.created_at`,
-    [organizationId]
+    [status, organizationId]
   );
   res.json({ bids });
 }));
 
 app.post('/api/bids', requireRoles(...bidEditors), asyncRoute(async (req, res) => {
   const { project_name: projectName, project_location: projectLocation, bid_deadline: deadline, owner_name: ownerName } = req.body;
-  if (!projectName?.trim()) throw httpError(400, 'Project name is required.');
+  if (typeof projectName !== 'string' || !projectName.trim()) throw httpError(400, 'Project name is required.');
   if (projectLocation !== undefined && typeof projectLocation !== 'string') throw httpError(400, 'Project location must be text.');
   if (projectLocation?.trim().length > 255) throw httpError(400, 'Project location must be under 255 characters.');
+  if (projectName.trim().length > 180) throw httpError(400, 'Project name must be under 180 characters.');
   if (!isValidDate(deadline)) throw httpError(400, 'A valid bid submission deadline is required.');
+  if (ownerName !== undefined && typeof ownerName !== 'string') throw httpError(400, 'Bid owner must be text.');
   if (!ownerName?.trim() && req.auth.role !== 'OWNER_MANAGER') throw httpError(400, 'Bid owner is required.');
   const bidNumber = generateBidNumber();
-  const [result] = await pool.execute(
-    'INSERT INTO bids (organization_id, bid_number, project_name, project_location, bid_deadline, owner_name) VALUES (?, ?, ?, ?, ?, ?)',
-    [req.auth.organization_id, bidNumber, projectName.trim(), projectLocation?.trim() || null, deadline, ownerName?.trim() || req.auth.display_name]
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [result] = await connection.execute(
+      'INSERT INTO bids (organization_id, bid_number, project_name, project_location, bid_deadline, owner_name) VALUES (?, ?, ?, ?, ?, ?)',
+      [req.auth.organization_id, bidNumber, projectName.trim(), projectLocation?.trim() || null, deadline, ownerName?.trim() || req.auth.display_name]
+    );
+    await addBidEvent(connection, result.insertId, req.auth.user_id, 'CREATED', { bid_number: bidNumber });
+    const [rows] = await connection.execute('SELECT * FROM bids WHERE id = ? AND organization_id = ?', [result.insertId, req.auth.organization_id]);
+    await connection.commit();
+    res.status(201).json({ bid: rows[0] });
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
+}));
+
+app.patch('/api/bids/:id', requireRoles(...bidEditors), asyncRoute(async (req, res) => {
+  const version = requireVersion(req.body.version);
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [rows] = await connection.execute(
+      'SELECT * FROM bids WHERE id = ? AND organization_id = ? FOR UPDATE',
+      [req.params.id, req.auth.organization_id]
+    );
+    const bid = rows[0];
+    if (!bid || bid.status !== 'ACTIVE') throw httpError(404, 'Active project not found.');
+    if (Number(bid.version) !== version) throw httpError(409, 'This project changed elsewhere. Refresh and retry.');
+
+    if (req.body.project_name !== undefined && typeof req.body.project_name !== 'string') {
+      throw httpError(400, 'Project name must be text.');
+    }
+    if (req.body.owner_name !== undefined && typeof req.body.owner_name !== 'string') {
+      throw httpError(400, 'Bid owner must be text.');
+    }
+    const projectName = req.body.project_name === undefined ? bid.project_name : req.body.project_name.trim();
+    const ownerName = req.body.owner_name === undefined ? bid.owner_name : req.body.owner_name.trim();
+    const projectLocation = req.body.project_location === undefined
+      ? bid.project_location
+      : typeof req.body.project_location === 'string' ? req.body.project_location.trim() || null : undefined;
+    const deadline = req.body.bid_deadline === undefined ? bid.bid_deadline : req.body.bid_deadline;
+    if (!projectName || projectName.length > 180) throw httpError(400, 'Enter a project name under 180 characters.');
+    if (!ownerName || ownerName.length > 120) throw httpError(400, 'Enter a bid owner under 120 characters.');
+    if (projectLocation === undefined || (projectLocation && projectLocation.length > 255)) {
+      throw httpError(400, 'Project location must be text under 255 characters.');
+    }
+    if (!isValidDate(deadline)) throw httpError(400, 'A valid bid submission deadline is required.');
+    if (deadline !== bid.bid_deadline) {
+      const [requests] = await connection.execute(
+        'SELECT COUNT(*) AS invalid_count FROM quote_requests WHERE bid_id = ? AND requested_due_date >= ?',
+        [bid.id, deadline]
+      );
+      if (Number(requests[0].invalid_count)) {
+        throw httpError(400, 'Supplier response deadlines must remain before the bid deadline.');
+      }
+    }
+
+    await connection.execute(
+      `UPDATE bids SET project_name = ?, project_location = ?, bid_deadline = ?, owner_name = ?,
+       version = version + 1 WHERE id = ? AND version = ?`,
+      [projectName, projectLocation, deadline, ownerName, req.params.id, version]
+    );
+    await addBidEvent(connection, bid.id, req.auth.user_id, 'UPDATED', {
+      before: {
+        project_name: bid.project_name,
+        project_location: bid.project_location,
+        bid_deadline: bid.bid_deadline,
+        owner_name: bid.owner_name
+      },
+      after: {
+        project_name: projectName,
+        project_location: projectLocation,
+        bid_deadline: deadline,
+        owner_name: ownerName
+      }
+    });
+    await connection.commit();
+    const [updated] = await pool.execute('SELECT * FROM bids WHERE id = ? AND organization_id = ?', [bid.id, req.auth.organization_id]);
+    res.json({ bid: updated[0] });
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
+}));
+
+app.post('/api/bids/:id/archive', requireRoles(...bidEditors), asyncRoute(async (req, res) => {
+  const version = requireVersion(req.body.version);
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [rows] = await connection.execute(
+      'SELECT id, status, version FROM bids WHERE id = ? AND organization_id = ? FOR UPDATE',
+      [req.params.id, req.auth.organization_id]
+    );
+    const bid = rows[0];
+    if (!bid) throw httpError(404, 'Project not found.');
+    if (Number(bid.version) !== version) throw httpError(409, 'This project changed elsewhere. Refresh and retry.');
+    if (bid.status !== 'ACTIVE') throw httpError(409, 'Only active projects can be archived.');
+    await connection.execute('UPDATE bids SET status = ?, version = version + 1 WHERE id = ?', ['ARCHIVED', bid.id]);
+    await addBidEvent(connection, bid.id, req.auth.user_id, 'ARCHIVED');
+    await connection.commit();
+    const [updated] = await pool.execute('SELECT * FROM bids WHERE id = ?', [bid.id]);
+    res.json({ bid: updated[0] });
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
+}));
+
+app.post('/api/bids/:id/reopen', requireRoles(...bidEditors), asyncRoute(async (req, res) => {
+  const version = requireVersion(req.body.version);
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [rows] = await connection.execute(
+      'SELECT id, status, version FROM bids WHERE id = ? AND organization_id = ? FOR UPDATE',
+      [req.params.id, req.auth.organization_id]
+    );
+    const bid = rows[0];
+    if (!bid) throw httpError(404, 'Project not found.');
+    if (Number(bid.version) !== version) throw httpError(409, 'This project changed elsewhere. Refresh and retry.');
+    if (bid.status !== 'ARCHIVED') throw httpError(409, 'Only archived projects can be reopened.');
+    await connection.execute('UPDATE bids SET status = ?, version = version + 1 WHERE id = ?', ['ACTIVE', bid.id]);
+    await addBidEvent(connection, bid.id, req.auth.user_id, 'REOPENED');
+    await connection.commit();
+    const [updated] = await pool.execute('SELECT * FROM bids WHERE id = ?', [bid.id]);
+    res.json({ bid: updated[0] });
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
+}));
+
+app.post('/api/bids/:id/duplicate', requireRoles(...bidEditors), asyncRoute(async (req, res) => {
+  const projectName = typeof req.body.project_name === 'string' ? req.body.project_name.trim() : '';
+  const ownerName = typeof req.body.owner_name === 'string' ? req.body.owner_name.trim() : '';
+  const deadline = req.body.bid_deadline;
+  if (!projectName || projectName.length > 180) throw httpError(400, 'Enter a project name under 180 characters.');
+  if (!ownerName || ownerName.length > 120) throw httpError(400, 'Enter a bid owner under 120 characters.');
+  if (!isValidDate(deadline)) throw httpError(400, 'A valid bid submission deadline is required.');
+
+  const connection = await pool.getConnection();
+  let newBidId;
+  let copiedRequestCount = 0;
+  try {
+    await connection.beginTransaction();
+    const [sources] = await connection.execute(
+      'SELECT * FROM bids WHERE id = ? AND organization_id = ? FOR UPDATE',
+      [req.params.id, req.auth.organization_id]
+    );
+    const source = sources[0];
+    if (!source) throw httpError(404, 'Project not found.');
+    const [sourceRequests] = await connection.execute(
+      `SELECT supplier_id, package_name, scope_description, specification_reference, quantity,
+        unit_of_measure, delivery_location, supplier_instructions, not_applicable_json, critical
+       FROM quote_requests WHERE bid_id = ? ORDER BY id`,
+      [source.id]
+    );
+    if (sourceRequests.length > 500) throw httpError(409, 'This project has too many response rows to duplicate in one operation.');
+    const bidNumber = generateBidNumber();
+    const [createdBid] = await connection.execute(
+      `INSERT INTO bids
+       (organization_id, bid_number, project_name, project_location, bid_deadline, owner_name)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [req.auth.organization_id, bidNumber, projectName, source.project_location, deadline, ownerName]
+    );
+    newBidId = createdBid.insertId;
+    const requestedDueDate = suggestedDueDate(deadline, defaultBufferDays);
+    for (const request of sourceRequests) {
+      const [createdRequest] = await connection.execute(
+        `INSERT INTO quote_requests
+         (bid_id, supplier_id, package_name, scope_description, specification_reference, quantity,
+          unit_of_measure, delivery_location, supplier_instructions, not_applicable_json, owner_name, requested_due_date, critical)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [newBidId, request.supplier_id, request.package_name, request.scope_description,
+          request.specification_reference, request.quantity, request.unit_of_measure,
+           request.delivery_location, request.supplier_instructions,
+           request.not_applicable_json === null ? null : typeof request.not_applicable_json === 'string'
+             ? request.not_applicable_json
+             : JSON.stringify(request.not_applicable_json),
+          ownerName, requestedDueDate, request.critical]
+      );
+      await addActivity(connection, createdRequest.insertId, 'STATUS', `Copied from project ${source.bid_number}; supplier response reset to not sent.`, {
+        actor_name: req.auth.display_name
+      });
+      copiedRequestCount += 1;
+    }
+    await addBidEvent(connection, source.id, req.auth.user_id, 'DUPLICATED', {
+      new_bid_number: bidNumber,
+      new_project_name: projectName
+    });
+    await addBidEvent(connection, newBidId, req.auth.user_id, 'CREATED', {
+      bid_number: bidNumber,
+      copied_from: source.bid_number,
+      copied_request_count: copiedRequestCount
+    });
+    await connection.commit();
+  } catch (error) {
+    await connection.rollback();
+    if (error.code === 'ER_DUP_ENTRY') throw httpError(409, 'The copied project contains duplicate supplier/package records.');
+    throw error;
+  } finally {
+    connection.release();
+  }
+  const [bids] = await pool.execute('SELECT * FROM bids WHERE id = ? AND organization_id = ?', [newBidId, req.auth.organization_id]);
+  res.status(201).json({ bid: bids[0], copied_request_count: copiedRequestCount });
+}));
+
+app.get('/api/bids/:id/events', requireInternal, asyncRoute(async (req, res) => {
+  const [bids] = await pool.execute(
+    'SELECT id FROM bids WHERE id = ? AND organization_id = ?',
+    [req.params.id, req.auth.organization_id]
   );
-  const [rows] = await pool.execute('SELECT * FROM bids WHERE id = ? AND organization_id = ?', [result.insertId, req.auth.organization_id]);
-  res.status(201).json({ bid: rows[0] });
+  if (!bids[0]) throw httpError(404, 'Project not found.');
+  const [events] = await pool.execute(
+    `SELECT e.id, e.event_type, e.details_json, e.created_at, u.display_name AS actor_name
+     FROM bid_events e JOIN users u ON u.id = e.user_id
+     WHERE e.bid_id = ? ORDER BY e.created_at DESC, e.id DESC`,
+    [req.params.id]
+  );
+  res.json({ events });
 }));
 
 app.patch('/api/bids/:id/location', requireRoles(...bidEditors), asyncRoute(async (req, res) => {
@@ -1142,7 +1383,7 @@ app.post('/api/requests', requireRoles(...requestEditors), asyncRoute(async (req
   }
 }));
 
-function normalizeRfqItems(items) {
+function normalizeRfqItems(items, requireComplete = false) {
   if (!Array.isArray(items) || items.length < 1 || items.length > 50) {
     throw httpError(400, 'Add between 1 and 50 RFQ items.');
   }
@@ -1157,6 +1398,18 @@ function normalizeRfqItems(items) {
     if (input.critical !== undefined && typeof input.critical !== 'boolean') {
       throw httpError(400, 'Critical item must be true or false.');
     }
+    if (input.not_applicable !== undefined
+      && (!input.not_applicable || typeof input.not_applicable !== 'object' || Array.isArray(input.not_applicable))) {
+      throw httpError(400, 'Not-applicable reasons must be provided as field/reason pairs.');
+    }
+    const notApplicable = {};
+    for (const [field, reason] of Object.entries(input.not_applicable || {})) {
+      if (!['scope_description', 'specification_reference', 'quantity_and_unit', 'delivery_location', 'supplier_instructions'].includes(field)
+        || typeof reason !== 'string' || reason.trim().length > 500) {
+        throw httpError(400, 'Each not-applicable reason must be text under 500 characters.');
+      }
+      if (reason.trim()) notApplicable[field] = reason.trim();
+    }
     const normalized = {
       package_name: String(input.package_name || '').trim(),
       scope_description: String(input.scope_description || '').trim(),
@@ -1165,6 +1418,7 @@ function normalizeRfqItems(items) {
       unit_of_measure: String(input.unit_of_measure || '').trim(),
       delivery_location: String(input.delivery_location || '').trim(),
       supplier_instructions: String(input.supplier_instructions || '').trim(),
+      not_applicable: notApplicable,
       critical: Boolean(input.critical)
     };
     if (!normalized.package_name || normalized.package_name.length > 180) throw httpError(400, 'Every item needs a package name under 180 characters.');
@@ -1178,6 +1432,20 @@ function normalizeRfqItems(items) {
     if (normalized.quantity !== null
       && (!Number.isFinite(normalized.quantity) || normalized.quantity < 0 || normalized.quantity > 99999999999.999)) {
       throw httpError(400, 'Quantity must be between 0 and 99,999,999,999.999.');
+    }
+    if (requireComplete) {
+      const requiredDetails = [
+        ['scope_description', normalized.scope_description, 'scope details'],
+        ['specification_reference', normalized.specification_reference, 'a specification or drawing reference'],
+        ['quantity_and_unit', normalized.quantity !== null && normalized.unit_of_measure, 'a quantity and unit of measure'],
+        ['delivery_location', normalized.delivery_location, 'a delivery location'],
+        ['supplier_instructions', normalized.supplier_instructions, 'commercial instructions for tax, freight and installation']
+      ];
+      for (const [field, value, label] of requiredDetails) {
+        if (!value && !normalized.not_applicable[field]) {
+          throw httpError(400, `Add ${label} or explain why it is not applicable.`);
+        }
+      }
     }
     return normalized;
   });
@@ -1286,7 +1554,7 @@ app.post('/api/rfqs', requireRoles(...requestEditors), asyncRoute(async (req, re
   if (!ownerName || ownerName.length > 120) throw httpError(400, 'Enter an accountable internal owner.');
   if (!['MANUAL', 'MATCHING'].includes(selectionMode)) throw httpError(400, 'Choose manual or automatic supplier matching.');
   if (!isValidDate(requestedDueDate)) throw httpError(400, 'A valid supplier response deadline is required.');
-  const normalizedItems = normalizeRfqItems(req.body.items);
+  const normalizedItems = normalizeRfqItems(req.body.items, true);
   let localSupplierIds = [];
   let supplierProfileIds = [];
   if (selectionMode === 'MANUAL') {
@@ -1427,12 +1695,14 @@ app.post('/api/rfqs', requireRoles(...requestEditors), asyncRoute(async (req, re
         const [created] = await connection.execute(
           `INSERT INTO quote_requests
             (bid_id, rfq_batch_id, supplier_id, package_name, scope_description, specification_reference,
-             quantity, unit_of_measure, delivery_location, supplier_instructions, owner_name,
+             quantity, unit_of_measure, delivery_location, supplier_instructions, not_applicable_json, owner_name,
              requested_due_date, status, critical)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'NOT_SENT', ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'NOT_SENT', ?)`,
           [bidId, batchId, supplier.id, item.package_name, item.scope_description || null,
             item.specification_reference || null, item.quantity, item.unit_of_measure || null,
-            item.delivery_location || null, item.supplier_instructions || null, ownerName,
+            item.delivery_location || null, item.supplier_instructions || null,
+            Object.keys(item.not_applicable).length ? JSON.stringify(item.not_applicable) : null,
+            ownerName,
             requestedDueDate, item.critical]
         );
         createdRequests.push({ id: created.insertId, supplier_id: Number(supplier.id) });

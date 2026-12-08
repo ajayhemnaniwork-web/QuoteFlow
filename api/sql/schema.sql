@@ -34,6 +34,18 @@ CREATE TABLE IF NOT EXISTS bids (
   CONSTRAINT fk_bids_organization FOREIGN KEY (organization_id) REFERENCES organizations(id)
 ) ENGINE=InnoDB;
 
+CREATE TABLE IF NOT EXISTS bid_events (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  bid_id BIGINT UNSIGNED NOT NULL,
+  user_id BIGINT UNSIGNED NOT NULL,
+  event_type ENUM('CREATED', 'UPDATED', 'ARCHIVED', 'REOPENED', 'DUPLICATED') NOT NULL,
+  details_json JSON NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT fk_bid_event_bid FOREIGN KEY (bid_id) REFERENCES bids(id) ON DELETE CASCADE,
+  CONSTRAINT fk_bid_event_user FOREIGN KEY (user_id) REFERENCES users(id),
+  INDEX idx_bid_events_bid_time (bid_id, created_at)
+) ENGINE=InnoDB;
+
 CREATE TABLE IF NOT EXISTS bid_documents (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
   bid_id BIGINT UNSIGNED NOT NULL,
@@ -205,6 +217,7 @@ CREATE TABLE IF NOT EXISTS quote_requests (
   unit_of_measure VARCHAR(50) NULL,
   delivery_location VARCHAR(255) NULL,
   supplier_instructions TEXT NULL,
+  not_applicable_json JSON NULL,
   owner_name VARCHAR(120) NOT NULL,
   requested_due_date DATE NOT NULL,
   sent_at DATETIME NULL,

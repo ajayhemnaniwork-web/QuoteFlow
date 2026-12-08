@@ -4,15 +4,16 @@ QuoteFlow is a lightweight construction bid-control platform that makes supplier
 
 ## Local MVP
 
-- Active bids with unique references and actual submission deadlines.
+- Editable active bids with unique references and actual submission deadlines; projects can be archived, reopened, or copied with package/supplier assignments reset to not sent.
 - Multi-item RFQs distributed to multiple suppliers in one action, with a separate quote response per supplier/item.
 - Two-calendar-day default supplier deadline, with a saved per-request override.
-- Outstanding, owner, status, critical and supplier/package filters; bid summary and CSV export.
+- Outstanding, owner, status, critical and supplier/package filters with sortable quote logs; bid summary and CSV export.
 - Call/email/note/escalation history, promises, next-action dates and owner-specific follow-up list.
 - Quote recording for amount, currency, taxes, freight, installation, exclusions, delivery terms and received date.
 - Explicit plug register with named estimate line, written assumption, source and risk level. A real quote replaces an active plug and retains its variance/history.
 - Quote comparison, local document attachments outside the static web root, CSV import preview/duplicate detection, and a responsive installable PWA.
 - MySQL persistence, parameterized SQL, validation, and optimistic record versions for conflicting edits.
+- Tenant-scoped bid change history for project creation, edits, duplication, archiving, and reopening.
 - Company-scoped records, password login, 12-hour HTTP-only sessions, and API-enforced roles.
 - Public owner signup with transactional organization creation and per-IP signup throttling.
 - Public signup for Owner / Manager, Lead Estimator, and Supplier accounts.
@@ -77,13 +78,21 @@ Authorization is checked by the API, not only hidden in the interface. Internal 
 
    Set `DEMO_PASSWORD` before seeding to choose another password for newly created demo users. Never use these local accounts or the documented password in a hosted environment.
 
-4. Start the API and web app:
+4. For isolated UAT, set a private test password and seed a separate, empty `quoteflow_uat` database:
+
+   ```sh
+   DB_NAME=quoteflow_uat UAT_PASSWORD='choose-a-local-test-password' npm run db:seed:uat
+   ```
+
+   The command refuses production mode, any database name other than `quoteflow_uat`, and any UAT database that already contains organizations, users, bids, or suppliers. It creates synthetic internal and supplier accounts, a 40-request bid log (26 quotations and 14 open requests), and four approved baseline package quotes. All generated users use the supplied `UAT_PASSWORD`; their login addresses are printed by the command. Do not use this dataset or password for production.
+
+5. Start the API and web app:
 
    ```sh
    npm run dev
    ```
 
-5. Open [http://localhost:5173](http://localhost:5173). The API health check is [http://localhost:4000/api/health](http://localhost:4000/api/health).
+6. Open [http://localhost:5173](http://localhost:5173). The API health check is [http://localhost:4000/api/health](http://localhost:4000/api/health).
 
 The Vite development server proxies `/api` to the local API. The `QUOTE_DUE_BUFFER_DAYS` setting defaults to `2` and accepts `1`–`30`. For LAN phone testing use `HOST=0.0.0.0` and set `VITE_API_URL` to `http://YOUR-LAN-IP:4000/api`. Override `VITE_API_URL`, `HOST`, `PORT`, `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_NAME`, `CORS_ORIGIN`, and `APP_BASE_URL` as required in local environment files. `TRUST_PROXY_HOPS` defaults to `0`; set it to the exact number of trusted reverse proxies in a hosted deployment so IP-based signup/login controls use the client address. Use HTTPS for a reliable PWA installation; on iPhone, open the HTTPS app in Safari and choose **Share → Add to Home Screen**.
 
@@ -97,7 +106,7 @@ For a new customer, open the public home page and choose **Create an account —
 
 ## Creating and sending an RFQ
 
-Set the project service location when creating the bid (or update it from the bid workspace). Open the project and choose **Create RFQ**. Manually select supplier records or preview suppliers matched by catalog relevance and service-area coverage. Automatic matching sends the full RFQ to every matching, discoverable supplier. Add the requested response date, owner, and line items with quantities, specification references, scope, delivery locations, and instructions. QuoteFlow creates a response for every item/supplier combination and emails each supplier one RFQ containing the full item list.
+Set the project service location when creating the bid (or update it from the bid workspace). Open the project and choose **Create RFQ**. Manually select supplier records or preview suppliers matched by catalog relevance and service-area coverage. Automatic matching sends the full RFQ to every matching, discoverable supplier. Add the requested response date, owner, and line items with quantities, specification references, scope, delivery locations, and instructions. For each missing checklist detail, enter a reason it does not apply; those notes are shown to suppliers. QuoteFlow creates a response for every item/supplier combination and emails each supplier one RFQ containing the full item list.
 
 An RFQ is marked **Sent** only after its supplier email succeeds. If SMTP is missing or delivery fails, the response rows remain **Not sent**; the workspace displays the delivery result and supplier access link. Configure SMTP before relying on automatic distribution.
 

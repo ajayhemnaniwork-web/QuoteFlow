@@ -9,6 +9,7 @@ const bid = {
   project_location: 'Seattle, Washington',
   bid_deadline: '2026-12-19',
   owner_name: 'Alex Morgan',
+  version: 0,
   request_count: 2,
   received_count: 0,
   outstanding_count: 2,
@@ -47,6 +48,7 @@ const bidDetails = {
   project_name: bid.project_name,
   bid_deadline: bid.bid_deadline,
   owner_name: bid.owner_name,
+  version: bid.version,
   status: bid.status
 };
 
@@ -59,7 +61,7 @@ const estimatorSession = {
   role: 'LEAD_ESTIMATOR'
 };
 
-function mockApi(user = estimatorSession, supplierRequests = [{ id: 8, project_name: 'Riverside Clinic', company_name: 'Northstar Mechanical', package_name: 'HVAC equipment', bid_deadline: '2026-12-19', requested_due_date: '2026-12-17', status: 'SENT', version: 0 }], supplierProfile = null, matchingProfiles = []) {
+function mockApi(user = estimatorSession, supplierRequests = [{ id: 8, project_name: 'Riverside Clinic', company_name: 'Northstar Mechanical', package_name: 'HVAC equipment', bid_deadline: '2026-12-19', requested_due_date: '2026-12-17', status: 'SENT', version: 0 }], supplierProfile = null, matchingProfiles = [], archivedProjects = []) {
   global.fetch = vi.fn(async (url) => {
     const body = url.endsWith('/api/auth/status')
       ? { needs_setup: false }
@@ -79,6 +81,8 @@ function mockApi(user = estimatorSession, supplierRequests = [{ id: 8, project_n
             ? { documents: [] }
           : url.endsWith('/api/bids/1/documents')
             ? { documents: [], events: [] }
+          : url.startsWith('/api/bids?status=ARCHIVED')
+            ? { bids: archivedProjects }
           : url.endsWith('/api/bids')
       ? { bids: [bid] }
       : url.endsWith('/api/bids/1/requests')
@@ -112,6 +116,7 @@ describe('QuoteFlow bid workspace', () => {
       if (url.endsWith('/api/auth/me')) return { ok: false, status: 401, json: async () => ({ error: 'Sign in to continue.' }) };
       if (url.endsWith('/api/auth/signup')) return { ok: true, status: 201, json: async () => ({ user: owner }) };
       if (url.endsWith('/api/bids')) return { ok: true, status: 200, json: async () => ({ bids: [] }) };
+      if (url.startsWith('/api/bids?status=ARCHIVED')) return { ok: true, status: 200, json: async () => ({ bids: [] }) };
       if (url.endsWith('/api/config')) return { ok: true, status: 200, json: async () => ({ quote_due_buffer_days: 2 }) };
       if (url.endsWith('/api/tasks')) return { ok: true, status: 200, json: async () => ({ tasks: [] }) };
       return { ok: true, status: 200, json: async () => ({}) };
@@ -202,6 +207,69 @@ describe('QuoteFlow bid workspace', () => {
     expect(screen.getAllByText('2', { selector: '.metric-value' })).toHaveLength(2);
   });
 
+  it('sorts the filtered quote log by supplier', async () => {
+    mockApi(estimatorSession, [requests[1], requests[0]]);
+    render(<App />);
+    const sortControl = await screen.findByLabelText('Sort supplier responses');
+    await waitFor(() => expect(sortControl).toBeEnabled());
+    fireEvent.change(sortControl, { target: { value: 'SUPPLIER' } });
+    const rows = screen.getAllByRole('row');
+    expect(rows[1]).toHaveTextContent('Northstar Mechanical');
+    expect(rows[2]).toHaveTextContent('Summit Supply');
+  });
+
+  it('edits project details using the current bid version', async () => {
+    render(<App />);
+    const editButton = await screen.findByRole('button', { name: 'Edit project' });
+    await waitFor(() => expect(editButton).toBeEnabled());
+    fireEvent.click(editButton);
+    fireEvent.change(screen.getByLabelText(/Project name/), { target: { value: 'Riverside Clinic Expansion' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save project' }));
+    await waitFor(() => {
+      expect(global.fetch.mock.calls.some(([url, options]) => url.endsWith('/api/bids/1') && options?.method === 'PATCH')).toBe(true);
+    });
+    const update = global.fetch.mock.calls.find(([url, options]) => url.endsWith('/api/bids/1') && options?.method === 'PATCH');
+    expect(JSON.parse(update[1].body)).toMatchObject({
+      project_name: 'Riverside Clinic Expansion',
+      project_location: bid.project_location,
+      bid_deadline: bid.bid_deadline,
+      owner_name: bid.owner_name,
+      version: 0
+    });
+  });
+
+  it('offers project duplication, archive, and reopening actions', async () => {
+    const archived = { id: 2, project_name: 'Archived project', version: 4 };
+    mockApi(estimatorSession, undefined, null, [], [archived]);
+    render(<App />);
+    const duplicateButton = await screen.findByRole('button', { name: 'Duplicate project' });
+    await waitFor(() => expect(duplicateButton).toBeEnabled());
+    fireEvent.click(duplicateButton);
+    expect(await screen.findByRole('heading', { name: 'Duplicate project' })).toBeInTheDocument();
+    expect(screen.getByText((content, element) => element?.tagName === 'P' && content.includes('follow-up history will not'))).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Create project copy' }));
+    await waitFor(() => {
+      expect(global.fetch.mock.calls.some(([url, options]) => url.endsWith('/api/bids/1/duplicate') && options?.method === 'POST')).toBe(true);
+    });
+    const duplicate = global.fetch.mock.calls.find(([url, options]) => url.endsWith('/api/bids/1/duplicate') && options?.method === 'POST');
+    expect(JSON.parse(duplicate[1].body)).toMatchObject({
+      project_name: `${bid.project_name} - Copy`,
+      owner_name: estimatorSession.display_name
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Archive project' }));
+    await waitFor(() => {
+      expect(global.fetch.mock.calls.some(([url, options]) => url.endsWith('/api/bids/1/archive') && options?.method === 'POST')).toBe(true);
+    });
+    fireEvent.change(screen.getByLabelText('Archived projects'), { target: { value: '2' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Reopen project' }));
+    await waitFor(() => {
+      expect(global.fetch.mock.calls.some(([url, options]) => url.endsWith('/api/bids/2/reopen') && options?.method === 'POST')).toBe(true);
+    });
+    const reopen = global.fetch.mock.calls.find(([url, options]) => url.endsWith('/api/bids/2/reopen') && options?.method === 'POST');
+    expect(JSON.parse(reopen[1].body)).toEqual({ version: 4 });
+  });
+
   it('uploads controlled project documents from the plan room', async () => {
     render(<App />);
     await screen.findByRole('option', { name: /Riverside Medical Center Renovation/ });
@@ -227,11 +295,14 @@ describe('QuoteFlow bid workspace', () => {
   it('creates one multi-item RFQ for several suppliers and reports email delivery status', async () => {
     render(<App />);
     fireEvent.click(await screen.findByRole('button', { name: 'Create RFQ' }));
-    fireEvent.click(screen.getByRole('checkbox', { name: /Northstar Mechanical/ }));
-    fireEvent.click(screen.getByRole('checkbox', { name: /Summit Supply/ }));
+    fireEvent.click(await screen.findByRole('checkbox', { name: /Northstar Mechanical/ }));
+    fireEvent.click(await screen.findByRole('checkbox', { name: /Summit Supply/ }));
     fireEvent.change(screen.getByLabelText(/Item \/ package name/), { target: { value: 'HVAC equipment' } });
     fireEvent.click(screen.getByRole('button', { name: 'Add item' }));
     fireEvent.change(screen.getAllByLabelText(/Item \/ package name/)[1], { target: { value: 'Controls package' } });
+    for (const reasonInput of screen.getAllByLabelText(/N\/A reason/)) {
+      fireEvent.change(reasonInput, { target: { value: 'Not applicable to this package.' } });
+    }
     fireEvent.click(screen.getByRole('button', { name: 'Send RFQ' }));
 
     expect(await screen.findByText('RFQ created for 2 items and 2 suppliers.')).toBeInTheDocument();
@@ -255,6 +326,9 @@ describe('QuoteFlow bid workspace', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Create RFQ' }));
     fireEvent.change(screen.getByLabelText('Supplier selection'), { target: { value: 'MATCHING' } });
     fireEvent.change(screen.getByLabelText(/Item \/ package name/), { target: { value: 'HVAC equipment' } });
+    for (const reasonInput of screen.getAllByLabelText(/N\/A reason/)) {
+      fireEvent.change(reasonInput, { target: { value: 'Not applicable to this package.' } });
+    }
     fireEvent.click(screen.getByRole('button', { name: 'Preview matches' }));
     expect(await screen.findByText('Seattle HVAC Co')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Send RFQ' }));
